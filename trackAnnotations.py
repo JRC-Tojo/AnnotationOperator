@@ -244,9 +244,10 @@ def track_and_transfer_annotations(old_pdf_path: Path, new_pdf_path: Path, outpu
 # --- スクリプトの実行テスト ---
 if __name__ == "__main__":
     # 使用する際はファイルパスを環境に合わせて変更してください
-    oldPath = Path(__file__).parent/'oldSample.pdf'
-    newPath = Path(__file__).parent/'newSample.pdf'
-    outputPath = Path(__file__).parent/'diff_annotated.pdf'
+    basePath = Path(__file__).parent / 'dist' / 'trackAnnot'
+    oldPath = basePath / 'oldSample.pdf'
+    newPath = basePath / 'newSample.pdf'
+    outputPath = basePath / 'track_annotated.pdf'
     
     # テスト用ファイルの存在チェック
     if oldPath.exists() and newPath.exists():

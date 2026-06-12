@@ -1,139 +1,185 @@
-from copy import deepcopy
 from pathlib import Path
 import fitz  # PyMuPDF
 import difflib
-from typing import List, Dict, Tuple, Optional
+import unicodedata
+from typing import List, Tuple
+from dataclasses import dataclass
 
-def find_best_matching_block(old_text: str, new_blocks: List[Dict], threshold: float = 0.4) -> Tuple[Optional[Dict], float]:
-    """新PDFの特定範囲のブロック群から、旧テキストと最も類似度が高いブロックを探索する"""
-    best_ratio = 0.0
-    best_block = None
+@dataclass
+class Token:
+    """1文字ごとのテキストと座標情報を保持するデータクラス"""
+    text: str
+    rect: fitz.Rect
+    page_num: int
 
-    for new_block in new_blocks:
-        # 空文字ブロックのスキップ
-        if not new_block["text"]:
-            continue
-        ratio = difflib.SequenceMatcher(None, old_text, new_block["text"]).quick_ratio()
-        if ratio > best_ratio:
-            best_ratio = ratio
-            best_block = new_block
-
-    if best_ratio >= threshold:
-        return best_block, best_ratio
-    return None, 0.0
-
-def extract_changed_segments(old_text: str, new_text: str) -> List[str]:
+def get_valid_char(text: str) -> str:
     """
-    旧テキストと新テキストを比較し、新テキスト側で『変更・追加』された具体的な文字列のリストを抽出する
+    比較に有効な文字のみを抽出し、無効な記号や文字化けを切り捨てる正規化処理
     """
-    if old_text == new_text:
+    if not text:
+        return ""
+        
+    # PDF特有の未定義文字(cid:~)はノイズになるため除外
+    if "cid:" in text:
+        return ""
+        
+    # 改行やスペースなどの空白文字は比較から除外（文字の詰まりによる差分を防ぐため）
+    if text.isspace() or not text.isprintable():
+        return ""
+        
+    # 文字化けしてUnicodeの「私用領域 (Private Use Area)」などに割り当てられた記号を除外
+    # ※正しい「φ」や「σ」は残りますが、PDF側のフォント問題で壊れているものはここで落とします
+    category = unicodedata.category(text[0])
+    if category in ('Co', 'Cs'):  # Co: Private Use, Cs: Surrogate
+        return ""
+        
+    # 比較インデックスがズレるのを防ぐため、必ず1文字だけ返す
+    return text[0]
+
+def extract_document_chars(doc: fitz.Document) -> List[Token]:
+    """
+    ドキュメント全体から「1文字ずつ」正確な座標と共に抽出する。
+    単語単位のズレをなくし、ピンポイントなアノテーションを可能にする。
+    """
+    tokens = []
+    for page_num in range(len(doc)):
+        page = doc[page_num]
+        
+        # rawdictを使用することで、1文字(char)単位の厳密な情報を取得
+        data = page.get_text("rawdict")
+        for block in data.get("blocks", []):
+            if block.get("type") != 0:  # テキストブロック以外(画像等)はスキップ
+                continue
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    for char_info in span.get("chars", []):
+                        raw_char = char_info.get("c", "")
+                        valid_char = get_valid_char(raw_char)
+                        
+                        if valid_char:
+                            tokens.append(Token(
+                                text=valid_char,
+                                rect=fitz.Rect(char_info["bbox"]),
+                                page_num=page_num
+                            ))
+    return tokens
+
+def merge_tokens_into_rects(tokens: List[Token], max_char_gap: float = 8.0, max_line_gap: float = 4.0) -> List[Tuple[int, fitz.Rect, str]]:
+    """
+    隣接する変更文字のRect(矩形)を結合し、見やすい1つの枠にまとめる。
+    """
+    if not tokens:
         return []
+        
+    merged = []
+    current_page = tokens[0].page_num
+    current_rect = fitz.Rect(tokens[0].rect)
+    combined_text = [tokens[0].text]
+    
+    for token in tokens[1:]:
+        is_same_page = token.page_num == current_page
+        
+        # Y座標が近く（同じ行内か）、X座標が近い（隣の文字か）を判定
+        is_same_line = abs(token.rect.y0 - current_rect.y0) <= max_line_gap or abs(token.rect.y1 - current_rect.y1) <= max_line_gap
+        # tokenがcurrent_rectの右側に隣接している、あるいは被っているか
+        is_adjacent = (token.rect.x0 - current_rect.x1) <= max_char_gap
+        
+        if is_same_page and is_same_line and is_adjacent:
+            # 矩形を合成（広げる）
+            current_rect |= token.rect
+            combined_text.append(token.text)
+        else:
+            # 離れた文字の場合は、一度現在の枠を保存して新しい枠を作り直す
+            merged.append((current_page, fitz.Rect(current_rect), "".join(combined_text)))
+            current_page = token.page_num
+            current_rect = fitz.Rect(token.rect)
+            combined_text = [token.text]
+            
+    merged.append((current_page, fitz.Rect(current_rect), "".join(combined_text)))
+    return merged
 
-    sm = difflib.SequenceMatcher(None, old_text, new_text)
-    changed_segments = []
-
-    # opcodes: (処理タグ, 旧開始, 旧終了, 新開始, 新終了)
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
-        # 新ファイル側で文字が書き換わった(replace)、または追記された(insert)部分
-        if tag in ('replace', 'insert'):
-            segment = new_text[j1:j2].strip()
-            # 1文字以上の意味のある変更のみを対象（改行やスペースのみの変更を除外）
-            if segment and not segment.isspace():
-                changed_segments.append(segment)
-                
-    return changed_segments
-
-def auto_detect_and_annotate_diffs(old_pdf_path: Path, new_pdf_path: Path, output_pdf_path: Path, search_range: int = 5):
-    """
-    事前アノテーションなしで、旧PDFから新PDFへのテキスト変更箇所を自動検出し、
-    新PDF側の変更された文言にアノテーション（赤枠）を付与する。
-    """
+def auto_detect_and_annotate_diffs(old_pdf_path: Path, new_pdf_path: Path, output_pdf_path: Path) -> None:
     old_doc = fitz.open(old_pdf_path)
     new_doc = fitz.open(new_pdf_path)
-    new_blocks_cache = {}
 
-    def get_new_blocks_in_range(center_page: int) -> List[Dict]:
-        start_page = max(0, center_page - search_range)
-        end_page = min(len(new_doc) - 1, center_page + search_range)
-        range_blocks = []
-        for p in range(start_page, end_page + 1):
-            if p not in new_blocks_cache:
-                new_blocks_cache[p] = [
-                    {"page_num": p, "rect": fitz.Rect(b[:4]), "text": b[4].strip()} 
-                    for b in new_doc[p].get_text("blocks") if b[6] == 0
-                ]
-            range_blocks.extend([b.copy() for b in new_blocks_cache[p]])
-        return range_blocks
+    # 1. 全ページから「1文字単位」で抽出
+    old_tokens = extract_document_chars(old_doc)
+    new_tokens = extract_document_chars(new_doc)
 
-    # 旧PDFの全ブロックを主軸にループを回す
-    for page_num in range(len(old_doc)):
-        old_page = old_doc[page_num]
-        old_page_blocks = [
-            {"rect": fitz.Rect(b[:4]), "text": b[4].strip()} 
-            for b in old_page.get_text("blocks") if b[6] == 0
-        ]
+    # 2. 比較速度を最大化するため、抽出した文字リストを1つの長い文字列に結合
+    # （difflibは文字列同士の比較であれば数万文字あっても数秒で処理可能）
+    old_string = "".join([t.text for t in old_tokens])
+    new_string = "".join([t.text for t in new_tokens])
 
-        for old_block in old_page_blocks:
-            if not old_block["text"]:
-                continue
-
-            # 1. 周辺ページから最も文脈が近い（類似度の高い）新ブロックを探す
-            target_new_blocks = get_new_blocks_in_range(page_num)
-            new_anchor_block, sim_ratio = find_best_matching_block(old_block["text"], target_new_blocks)
+    # 3. 全文ストリーム同士で差分を計算
+    # print(old_string, file=open('old_string.txt', 'w', encoding='utf-8'))
+    # print(new_string, file=open('new_string.txt', 'w', encoding='utf-8'))
+    sm = difflib.SequenceMatcher(None, old_string, new_string)
+    
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == 'equal':
+            continue
             
-            # 対応する新ブロックが見つかり、かつ完全に一致していない（変更の可能性がある）場合
-            if new_anchor_block and sim_ratio < 1.0:
+        elif tag in ('replace', 'insert'):
+            # --- 【変更・追加】対象となる新PDF側の文字だけを取得 ---
+            target_tokens = new_tokens[j1:j2]
+            
+            # 変更された文字同士が隣接している場合は枠を結合
+            merged_items = merge_tokens_into_rects(target_tokens)
+            
+            # 旧値の取得
+            old_val = "".join([t.text for t in old_tokens[i1:i2]]) if tag == 'replace' else ""
+            
+            for page_num, rect, text in merged_items:
+                page = new_doc[page_num]
                 
-                # 2. ブロック内のどの文言が変更・追記されたかを文字レベルで抽出
-                changed_texts = extract_changed_segments(old_block["text"], new_anchor_block["text"])
-                input(changed_texts)
-                
-                if not changed_texts:
-                    continue
+                # 安全対策
+                draw_rect = fitz.Rect(rect)
+                draw_rect.normalize()
+                if draw_rect.width < 1.0: draw_rect.x1 = draw_rect.x0 + 1.0
+                if draw_rect.height < 1.0: draw_rect.y1 = draw_rect.y0 + 1.0
 
-                new_page = new_doc[new_anchor_block["page_num"]]
+                # 新しい変更箇所のみに赤枠を追加
+                annot = page.add_rect_annot(draw_rect)
+                annot.set_colors(colors={"stroke": (1, 0, 0)})
                 
-                # 3. 抽出された各変更文字列に対して、新ブロック内での正確な位置を割り出す
-                for target_text in changed_texts:
-                    # テキストがあまりに短い（1文字など）場合の誤検知を防ぐガード（必要に応じて調整）
-                    if len(target_text) < 1:
-                        continue
-                        
-                    # TODO: 探索対象のブロックに変更後の文字が複数存在する場合は、真に変更された場所でなくてもハイライト(下記例では``の文字)されてしまう
-                    # ex) 変更文字 5 -> 4: 【基礎標準(H2`4`)】 解 6.`4`-5 より式 (`4`.2)による。
-                    search_clip = fitz.Rect(new_anchor_block["rect"])
-                    text_instances = new_page.search_for(target_text, clip=search_clip)
+                if tag == 'replace':
+                    info_text = f"【更新あり】\n旧値: {old_val}\n新値: {text}"
+                else:
+                    info_text = f"【新規追加】\n追加された文言: {text}"
                     
-                    if text_instances:
-                        for text_instance in text_instances:
-                            draw_rect = fitz.Rect(text_instance)
-                                
-                            # 安全対策（正規化と最小サイズ確保）
-                            draw_rect.normalize()
-                            if draw_rect.width < 1.0: draw_rect.x1 = draw_rect.x0 + 1.0
-                            if draw_rect.height < 1.0: draw_rect.y1 = draw_rect.y0 + 1.0
-
-                            # 新PDFの変更箇所に赤枠を追加
-                            new_annot = new_page.add_rect_annot(draw_rect)
-                            new_annot.set_colors(colors={"stroke": (1, 0, 0)})  # 変更箇所は赤枠
-                            
-                            info_text = f"【自動検出された変更】\n新テキストに更新・追記があります:\n「{target_text}」"
-                            info_text = f"【更新あり】\n旧値: {old_block["text"]}\n新値: {target_text}"
-                            new_annot.set_info(info={"title": "自動差分検出", "content": info_text})
-                            new_annot.update()
+                annot.set_info(info={"title": "自動差分検出", "content": info_text})
+                annot.update()
+                
+        elif tag == 'delete':
+            # --- 【完全削除】 ---
+            deleted_val = "".join([t.text for t in old_tokens[i1:i2]])
+            
+            # 新PDFで削除された文字の「直前」の文字座標を取得してアイコンを配置
+            target_idx = min(j1, len(new_tokens) - 1)
+            if target_idx >= 0:
+                target_token = new_tokens[target_idx]
+                page = new_doc[target_token.page_num]
+                
+                annot = page.add_text_annot(target_token.rect.top_right, "Deleted")
+                annot.set_colors(colors={"stroke": (0, 0, 1)})
+                
+                info_text = f"【削除あり】\n削除された文言:\n{deleted_val}"
+                annot.set_info(info={"title": "自動差分検出: 削除", "content": info_text})
+                annot.update()
 
     new_doc.save(output_pdf_path)
     old_doc.close()
     new_doc.close()
-    print(f"自動差分チェックが完了しました。出力ファイル: {output_pdf_path}")
 
-# --- スクリプトの実行テスト ---
 if __name__ == "__main__":
-    oldPath = Path(__file__).parent / 'oldSample.pdf'
-    newPath = Path(__file__).parent / 'newSample.pdf'
-    outputPath = Path(__file__).parent / 'auto_diff_annotated.pdf'
+    basePath = Path(__file__).parent / 'dist' / 'searchDiff'
+    oldPath = basePath / 'oldSample2.pdf'
+    newPath = basePath / 'newSample2.pdf'
+    outputPath = basePath / 'search_diff_annotated2.pdf'
     
     if oldPath.exists() and newPath.exists():
         auto_detect_and_annotate_diffs(oldPath, newPath, outputPath)
+        print(f"差分抽出が完了しました: {outputPath}")
     else:
         print("エラー: 比較対象のPDFファイルが配置されていません。")

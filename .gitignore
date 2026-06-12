@@ -11,3 +11,4 @@ wheels/
 
 # secret files
 *.pdf
+*.txt

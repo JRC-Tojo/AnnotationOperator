@@ -30,7 +30,7 @@ def get_valid_char(text: str) -> str:
     # 文字化けしてUnicodeの「私用領域 (Private Use Area)」などに割り当てられた記号を除外
     # ※正しい「φ」や「σ」は残りますが、PDF側のフォント問題で壊れているものはここで落とします
     category = unicodedata.category(text[0])
-    if category in ('Co', 'Cs'):  # Co: Private Use, Cs: Surrogate
+    if category in ('Co', 'Cs'):  # 私用領域やサロゲートペアなどの文字化け対策
         return ""
         
     # 比較インデックスがズレるのを防ぐため、必ず1文字だけ返す
@@ -141,32 +141,47 @@ def auto_detect_and_annotate_diffs(old_pdf_path: Path, new_pdf_path: Path, outpu
 
                 # 新しい変更箇所のみに赤枠を追加
                 annot = page.add_rect_annot(draw_rect)
-                annot.set_colors(colors={"stroke": (1, 0, 0)})
                 
+                # 色分け処理（赤：変更、緑：新規追加）
                 if tag == 'replace':
-                    info_text = f"【更新あり】\n旧値: {old_val}\n新値: {text}"
+                    annot.set_colors(colors={"stroke": (1, 0, 0)})  # 赤
+                    info_text = f"【変更箇所】\n旧値: {old_val}\n新値: {text}"
                 else:
+                    annot.set_colors(colors={"stroke": (0, 1, 0)})  # 緑
                     info_text = f"【新規追加】\n追加された文言: {text}"
                     
                 annot.set_info(info={"title": "自動差分検出", "content": info_text})
                 annot.update()
                 
         elif tag == 'delete':
-            # --- 【完全削除】 ---
             deleted_val = "".join([t.text for t in old_tokens[i1:i2]])
+            if not new_tokens:
+                continue
+                
+            # 新PDFのどの位置にカーソル（縦線）を引くか計算する
+            if j1 > 0:
+                # 削除された位置の直前の文字の「右端」
+                target_token = new_tokens[j1 - 1]
+                x_pos = target_token.rect.x1 + 1.5
+            else:
+                # 文頭で削除された場合は最初の文字の「左端」
+                target_token = new_tokens[0]
+                x_pos = target_token.rect.x0 - 1.5
+                
+            page = new_doc[target_token.page_num]
             
-            # 新PDFで削除された文字の「直前」の文字座標を取得してアイコンを配置
-            target_idx = min(j1, len(new_tokens) - 1)
-            if target_idx >= 0:
-                target_token = new_tokens[target_idx]
-                page = new_doc[target_token.page_num]
-                
-                annot = page.add_text_annot(target_token.rect.top_right, "Deleted")
-                annot.set_colors(colors={"stroke": (0, 0, 1)})
-                
-                info_text = f"【削除あり】\n削除された文言:\n{deleted_val}"
-                annot.set_info(info={"title": "自動差分検出: 削除", "content": info_text})
-                annot.update()
+            # カーソルのように表示するための縦線の始点と終点
+            p1 = fitz.Point(x_pos, target_token.rect.y0)
+            p2 = fitz.Point(x_pos, target_token.rect.y1)
+            
+            # 直線（Line Annot）を追加
+            annot = page.add_line_annot(p1, p2)
+            annot.set_colors(colors={"stroke": (0, 0, 1)})  # 青
+            annot.set_border(width=3)  # やや太めの線に設定
+            
+            info_text = f"【削除箇所】\n以下の文言が削除されました:\n{deleted_val}"
+            annot.set_info(info={"title": "自動差分検出: 削除", "content": info_text})
+            annot.update()
 
     new_doc.save(output_pdf_path)
     old_doc.close()

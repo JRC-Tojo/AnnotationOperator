@@ -47,7 +47,7 @@ def extract_document_chars(doc: fitz.Document) -> List[Token]:
         
         # rawdictを使用することで、1文字(char)単位の厳密な情報を取得
         data = page.get_text("rawdict")
-        for block in data.get("blocks", []):
+        for block in data.get("blocks", []): # type: ignore
             if block.get("type") != 0:  # テキストブロック以外(画像等)はスキップ
                 continue
             for line in block.get("lines", []):
